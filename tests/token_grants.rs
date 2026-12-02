@@ -1,0 +1,343 @@
+mod common;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel::http::client;
+use laravel::testing::prelude::*;
+use rsa::pkcs1v15::SigningKey;
+use rsa::sha2::Sha256;
+use rsa::signature::{SignatureEncoding, Signer};
+use rsa::traits::PublicKeyParts;
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use serde_json::json;
+
+use common::{create, make_user, password_tokens, token_form};
+use laravel_passport::clients::ClientRepository;
+
+#[laravel::test(app = create)]
+async fn password_grant_issues_tokens_and_guard_allows_me(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+        ]))
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({
+        "token_type": "Bearer",
+        "expires_in": 31_536_000,
+    }));
+    let access_token = response.json()["access_token"]
+        .as_str()
+        .expect("access token in response")
+        .to_owned();
+
+    app.get("/api/me")
+        .token(&access_token)
+        .await
+        .assert_json(json!({ "email": "budi@example.com" }));
+
+    // Tanpa bearer token, route yang dilindungi menolak.
+    app.get("/api/me").await.assert_status(401);
+
+    // Token acak juga ditolak.
+    app.get("/api/me")
+        .token("not-a-real-token")
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn password_grant_rejects_wrong_password_and_wrong_client(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = make_user().await?;
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "wrong-password"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("client_id", "test-client"),
+            ("client_secret", "wrong-secret"),
+        ])
+        .await
+        .assert_json(json!({ "error": "invalid_client" }));
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", "nobody@example.com"),
+            ("password", "secret123"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn refresh_token_rotates_and_old_token_is_rejected(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (old_access, old_refresh) = password_tokens(&app, &user.email).await;
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", old_refresh.as_str()),
+        ]))
+        .await;
+    response.assert_status(200);
+    let new_body = response.json();
+    let new_access = new_body["access_token"].as_str().unwrap().to_owned();
+    assert_ne!(old_access, new_access);
+
+    // Refresh token lama tidak bisa dipakai dua kali.
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", old_refresh.as_str()),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    // Access token lama ikut tercabut saat rotasi.
+    app.get("/api/me")
+        .token(&old_access)
+        .await
+        .assert_status(401);
+    app.get("/api/me").token(&new_access).await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_credentials_grant_issues_access_token_without_refresh_token(
+    app: Application,
+) -> laravel::Result<()> {
+    let (client, secret) =
+        ClientRepository::create_client_credentials_grant_client("Test CC").await?;
+    let secret = secret.expect("client credentials client punya secret");
+
+    let response = app
+        .post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", client.id.as_str()),
+            ("client_secret", secret.as_str()),
+        ])
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+    response.assert_json_missing_path("refresh_token");
+
+    // Token client credentials tidak punya user, jadi guard menolaknya.
+    let access_token = response.json()["access_token"].as_str().unwrap().to_owned();
+    app.get("/api/me")
+        .token(&access_token)
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn unknown_scope_is_rejected(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("scope", "admin:delete"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_scope" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_google_issues_tokens(app: Application) -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "googleapis.com/oauth2/v2/userinfo",
+        json!({
+            "id": "google-123",
+            "email": "taylor@laravel.com",
+            "verified_email": true,
+            "name": "Taylor Otwell",
+        }),
+    );
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "google"),
+            ("access_token", "google-access-token"),
+        ]))
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+
+    app.assert_database_has(
+        "test_users",
+        json!({ "email": "taylor@laravel.com", "provider_id": "google-123" }),
+    )
+    .await;
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_google_rejects_an_invalid_provider_token(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "googleapis.com/oauth2/v2/userinfo",
+        client::response().status(401).json(json!({})),
+    );
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "google"),
+            ("access_token", "bad-token"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_apple_verifies_the_jwks_signature(
+    app: Application,
+) -> laravel::Result<()> {
+    let (private_key, public_key) = test_keypair();
+    let _http = client::fake().with("appleid.apple.com/auth/keys", apple_jwks(&public_key));
+
+    let id_token = signed_apple_id_token(&private_key);
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "apple"),
+            ("access_token", id_token.as_str()),
+        ]))
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+
+    app.assert_database_has(
+        "test_users",
+        json!({
+            "email": "taylor@privaterelay.appleid.com",
+            "provider_id": "apple-123",
+        }),
+    )
+    .await;
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_apple_rejects_a_tampered_id_token(
+    app: Application,
+) -> laravel::Result<()> {
+    let (private_key, public_key) = test_keypair();
+    let _http = client::fake().with("appleid.apple.com/auth/keys", apple_jwks(&public_key));
+
+    // Payload diubah setelah ditandatangani: signature tidak lagi cocok.
+    let id_token = signed_apple_id_token(&private_key);
+    let mut parts: Vec<&str> = id_token.split('.').collect();
+    let tampered_payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": "https://appleid.apple.com",
+            "aud": "com.example.web",
+            "sub": "apple-999",
+            "email": "attacker@example.com",
+            "email_verified": true,
+            "exp": 2_000_000_000,
+        })
+        .to_string(),
+    );
+    parts[1] = tampered_payload.as_str();
+    let tampered = parts.join(".");
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "apple"),
+            ("access_token", tampered.as_str()),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    Ok(())
+}
+
+/// Pasangan kunci RSA 1024-bit khusus test (cepat dibuat, tidak dipakai
+/// di tempat lain). Kunci publiknya dipalsukan sebagai JWKS Apple.
+fn test_keypair() -> (RsaPrivateKey, RsaPublicKey) {
+    let private_key =
+        RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).expect("test RSA keypair generates");
+    let public_key = private_key.to_public_key();
+    (private_key, public_key)
+}
+
+fn apple_jwks(public_key: &RsaPublicKey) -> serde_json::Value {
+    json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "test-key",
+            "use": "sig",
+            "alg": "RS256",
+            "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+        }],
+    })
+}
+
+/// ID token Apple yang benar-benar ditandatangani kunci test di atas.
+fn signed_apple_id_token(private_key: &RsaPrivateKey) -> String {
+    let header = URL_SAFE_NO_PAD.encode(json!({ "alg": "RS256", "kid": "test-key" }).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": "https://appleid.apple.com",
+            "aud": "com.example.web",
+            "sub": "apple-123",
+            "email": "taylor@privaterelay.appleid.com",
+            "email_verified": true,
+            "exp": 2_000_000_000,
+        })
+        .to_string(),
+    );
+    let signing_input = format!("{header}.{payload}");
+    let signing_key = SigningKey::<Sha256>::new(private_key.clone());
+    let signature = signing_key.sign(signing_input.as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    format!("{signing_input}.{signature}")
+}

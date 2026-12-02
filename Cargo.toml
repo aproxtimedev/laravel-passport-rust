@@ -1,0 +1,26 @@
+[package]
+name = "laravel-passport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Full rewrite of laravel/passport for Laravel Rust: OAuth2 authorization server."
+license = "MIT"
+
+[lib]
+name = "laravel_passport"
+
+[dependencies]
+# Tanpa default features (inertia/minijinja) supaya aplikasi yang memakai
+# crate ini tidak dipaksa mengompilasinya; lihat docs/packages.md.
+laravel-rust = { version = "0.1", default-features = false, features = ["database-postgres"] }
+async-trait = "0.1"
+base64 = "0.22"
+hex = "0.4"
+rsa = { version = "0.9", features = ["sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+url = "2"
+
+[dev-dependencies]
+rand = "0.8"
