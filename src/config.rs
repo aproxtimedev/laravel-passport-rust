@@ -67,4 +67,10 @@ pub struct PassportConfig {
     /// saat memverifikasi ID token Apple).
     #[env("APPLE_CLIENT_ID")]
     pub apple_client_id: Option<String>,
+
+    /// Audience tambahan untuk grant `social` Apple (dipisah koma),
+    /// mis. Services ID bila aplikasi juga login lewat web Android.
+    /// `APPLE_CLIENT_ID` (bundle ID iOS) selalu diterima.
+    #[env("APPLE_AUDIENCES")]
+    pub apple_audiences: Option<String>,
 }

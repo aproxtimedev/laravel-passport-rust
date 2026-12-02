@@ -1,3 +1,12 @@
+//! Test grant token Passport, termasuk grant `social`.
+//!
+//! Test grant `social` Apple sengaja menahan `JWKS_TEST_LOCK` (std
+//! Mutex) melewati `await` supaya cache JWKS global tidak dipakai silang
+//! antar test — clippy `await_holding_lock` dimatikan untuk file ini
+//! karena itu disengaja dan lock-nya hanya dipegang selama satu test.
+
+#![allow(clippy::await_holding_lock)]
+
 mod common;
 
 use base64::Engine as _;
@@ -13,6 +22,12 @@ use serde_json::json;
 
 use common::{create, make_user, password_tokens, token_form};
 use laravel_passport::clients::ClientRepository;
+
+/// Test grant `social` Apple memakai JWKS palsu di URL yang sama dengan
+/// kunci yang dibuat per test, sementara cache JWKS bersifat global
+/// (satu proses test). Supaya test tidak saling memakai cache, keduanya
+/// mengunci [`JWKS_TEST_LOCK`] dan memanggil `clear_jwks_cache()` dulu.
+static JWKS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[laravel::test(app = create)]
 async fn password_grant_issues_tokens_and_guard_allows_me(app: Application) -> laravel::Result<()> {
@@ -234,6 +249,8 @@ async fn social_grant_with_google_rejects_an_invalid_provider_token(
 async fn social_grant_with_apple_verifies_the_jwks_signature(
     app: Application,
 ) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
     let (private_key, public_key) = test_keypair();
     let _http = client::fake().with("appleid.apple.com/auth/keys", apple_jwks(&public_key));
 
@@ -267,6 +284,8 @@ async fn social_grant_with_apple_verifies_the_jwks_signature(
 async fn social_grant_with_apple_rejects_a_tampered_id_token(
     app: Application,
 ) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
     let (private_key, public_key) = test_keypair();
     let _http = client::fake().with("appleid.apple.com/auth/keys", apple_jwks(&public_key));
 

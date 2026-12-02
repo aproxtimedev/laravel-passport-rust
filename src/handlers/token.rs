@@ -418,7 +418,16 @@ async fn social_grant(
             let Some(apple_client_id) = &config.apple_client_id else {
                 return Ok(error(StatusCode::BAD_REQUEST, "invalid_grant"));
             };
-            social::apple_user(store.as_ref(), provider_token, apple_client_id).await?
+            let mut audiences = vec![apple_client_id.as_str()];
+            if let Some(extra) = &config.apple_audiences {
+                audiences.extend(
+                    extra
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty()),
+                );
+            }
+            social::apple_user(store.as_ref(), provider_token, &audiences).await?
         }
         _ => return Ok(error(StatusCode::BAD_REQUEST, "unsupported_grant_type")),
     };

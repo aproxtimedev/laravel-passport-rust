@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::http::client;
@@ -9,6 +13,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::user_store::{PassportUser, UserStore};
+
+/// Toleransi selisih jam antara server kita dan Apple (detik).
+/// Apple di PHP memakai 3 detik; 5 detik memberi ruang lebih.
+pub const CLOCK_SKEW_LEEWAY: i64 = 5;
+
+/// Masa berlaku cache JWKS Apple (detik) — sama seperti PHP yang
+/// menyimpan kunci Apple di cache 5 menit.
+pub const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Verifikasi token akses Google lewat userinfo, lalu cari/buat user.
 /// Token yang tidak valid menghasilkan `None` (pemanggil membalas
@@ -64,9 +76,9 @@ pub async fn google_user(
 pub async fn apple_user(
     store: &dyn UserStore,
     id_token: &str,
-    apple_client_id: &str,
+    audiences: &[&str],
 ) -> laravel::Result<Option<PassportUser>> {
-    let claims = match verify_apple_id_token(id_token, apple_client_id).await {
+    let claims = match verify_apple_id_token(id_token, audiences).await {
         Ok(claims) => claims,
         Err(_) => return Ok(None),
     };
@@ -88,7 +100,7 @@ pub async fn apple_user(
         .await
 }
 
-async fn verify_apple_id_token(id_token: &str, client_id: &str) -> laravel::Result<Value> {
+async fn verify_apple_id_token(id_token: &str, audiences: &[&str]) -> laravel::Result<Value> {
     let mut parts = id_token.split('.');
     let (Some(header), Some(payload), Some(signature)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -104,42 +116,20 @@ async fn verify_apple_id_token(id_token: &str, client_id: &str) -> laravel::Resu
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .filter(Value::is_object)
         .ok_or_else(|| laravel::abort(502))?;
+    if header_json.get("alg").and_then(Value::as_str) != Some("RS256") {
+        return Err(laravel::abort(502));
+    }
     let kid = header_json["kid"]
         .as_str()
         .ok_or_else(|| laravel::abort(502))?;
 
-    #[derive(Deserialize)]
-    struct Jwks {
-        keys: Vec<Jwk>,
-    }
-    #[derive(Deserialize)]
-    struct Jwk {
-        kid: String,
-        #[allow(dead_code)]
-        kty: String,
-        n: String,
-        e: String,
-    }
-
-    let jwks: Jwks = client::get("https://appleid.apple.com/auth/keys")
-        .accept_json()
-        .ensure_successful()
-        .await?
-        .json()?;
+    let jwks = fetch_apple_jwks().await?;
     let key = jwks
         .keys
         .iter()
         .find(|key| key.kid == kid)
         .ok_or_else(|| laravel::abort(502))?;
-
-    let n = URL_SAFE_NO_PAD
-        .decode(&key.n)
-        .map_err(|_| laravel::abort(502))?;
-    let e = URL_SAFE_NO_PAD
-        .decode(&key.e)
-        .map_err(|_| laravel::abort(502))?;
-    let public_key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
-        .map_err(|_| laravel::abort(502))?;
+    let public_key = key.rsa_public_key().ok_or_else(|| laravel::abort(502))?;
     let signature_bytes = URL_SAFE_NO_PAD
         .decode(signature)
         .map_err(|_| laravel::abort(502))?;
@@ -160,21 +150,120 @@ async fn verify_apple_id_token(id_token: &str, client_id: &str) -> laravel::Resu
         return Err(laravel::abort(502));
     }
     let audience_ok = match claims.get("aud") {
-        Some(Value::String(aud)) => aud == client_id,
-        Some(Value::Array(auds)) => auds.iter().any(|aud| aud.as_str() == Some(client_id)),
+        Some(Value::String(aud)) => audiences.contains(&aud.as_str()),
+        Some(Value::Array(auds)) => auds
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|aud| audiences.contains(&aud)),
         _ => false,
     };
     if !audience_ok {
         return Err(laravel::abort(502));
     }
     let now = laravel::now().timestamp().as_second();
+    // `exp` wajib: token tanpa masa kedaluwarsa tidak boleh lolos.
+    let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
+        return Err(laravel::abort(502));
+    };
+    if exp <= now - CLOCK_SKEW_LEEWAY {
+        return Err(laravel::abort(502));
+    }
+    // `iat`/`nbf` dicek bila ada: token tidak boleh berasal dari masa
+    // depan (di luar toleransi selisih jam).
     if claims
-        .get("exp")
+        .get("iat")
         .and_then(Value::as_i64)
-        .is_some_and(|exp| exp <= now)
+        .is_some_and(|iat| iat > now + CLOCK_SKEW_LEEWAY)
+    {
+        return Err(laravel::abort(502));
+    }
+    if claims
+        .get("nbf")
+        .and_then(Value::as_i64)
+        .is_some_and(|nbf| nbf > now + CLOCK_SKEW_LEEWAY)
     {
         return Err(laravel::abort(502));
     }
 
     Ok(claims)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Jwks {
+    keys: Vec<Jwk>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Jwk {
+    kid: String,
+    /// Jenis kunci. Kunci non-RSA dilewati saat verifikasi (lihat
+    /// [`Jwk::rsa_public_key`]) — `n`/`e` yang tidak ada tidak boleh
+    /// membuat parsing seluruh daftar kunci gagal.
+    #[serde(default)]
+    kty: Option<String>,
+    #[serde(default)]
+    n: Option<String>,
+    #[serde(default)]
+    e: Option<String>,
+}
+
+impl Jwk {
+    /// Kunci publik RSA dari JWK ini, atau `None` bila kuncinya bukan
+    /// RSA (mis. EC) atau `n`/`e`-nya tidak ada / tidak bisa dibaca.
+    fn rsa_public_key(&self) -> Option<RsaPublicKey> {
+        if !matches!(self.kty.as_deref(), None | Some("RSA")) {
+            return None;
+        }
+        let n = URL_SAFE_NO_PAD.decode(self.n.as_ref()?).ok()?;
+        let e = URL_SAFE_NO_PAD.decode(self.e.as_ref()?).ok()?;
+        RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e)).ok()
+    }
+}
+
+struct CachedJwks {
+    fetched_at: Instant,
+    jwks: Jwks,
+}
+
+static JWKS_CACHE: LazyLock<Mutex<HashMap<String, CachedJwks>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Ambil JWKS Apple, memakai cache 5 menit bila masih segar.
+async fn fetch_apple_jwks() -> laravel::Result<Jwks> {
+    const URL: &str = "https://appleid.apple.com/auth/keys";
+    if let Some(cached) = JWKS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(URL)
+        .filter(|cached| cached.fetched_at.elapsed() < JWKS_CACHE_TTL)
+    {
+        return Ok(cached.jwks.clone());
+    }
+
+    let jwks: Jwks = client::get(URL)
+        .accept_json()
+        .ensure_successful()
+        .await?
+        .json()?;
+    JWKS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            URL.to_owned(),
+            CachedJwks {
+                fetched_at: Instant::now(),
+                jwks: jwks.clone(),
+            },
+        );
+    Ok(jwks)
+}
+
+/// Kosongkan cache JWKS. Dipakai test yang memalsukan JWKS (supaya kunci
+/// palsu dari test lain tidak terpakai) dan bila kunci Apple dirotasi
+/// secara darurat.
+pub fn clear_jwks_cache() {
+    JWKS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
