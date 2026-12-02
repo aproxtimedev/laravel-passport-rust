@@ -132,6 +132,7 @@ pub fn configure() -> ApplicationBuilder {
             ("PASSPORT_CLIENT_ID", "test-client"),
             ("PASSPORT_CLIENT_SECRET", "test-secret"),
             ("APPLE_CLIENT_ID", "com.example.web"),
+            ("GOOGLE_CLIENT_ID", "google-client-id"),
         ])
         .with_providers(|providers| {
             providers.add(PassportServiceProvider);

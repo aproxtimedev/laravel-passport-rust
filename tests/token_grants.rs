@@ -193,15 +193,25 @@ async fn unknown_scope_is_rejected(app: Application) -> laravel::Result<()> {
 
 #[laravel::test(app = create)]
 async fn social_grant_with_google_issues_tokens(app: Application) -> laravel::Result<()> {
-    let _http = client::fake().with(
-        "googleapis.com/oauth2/v2/userinfo",
-        json!({
-            "id": "google-123",
-            "email": "taylor@laravel.com",
-            "verified_email": true,
-            "name": "Taylor Otwell",
-        }),
-    );
+    let _http = client::fake()
+        .with(
+            "oauth2.googleapis.com/tokeninfo*",
+            json!({
+                "aud": "google-client-id",
+                "expires_in": "3600",
+                "email": "taylor@laravel.com",
+                "email_verified": "true",
+            }),
+        )
+        .with(
+            "googleapis.com/oauth2/v2/userinfo",
+            json!({
+                "id": "google-123",
+                "email": "taylor@laravel.com",
+                "verified_email": true,
+                "name": "Taylor Otwell",
+            }),
+        );
 
     let response = app
         .post("/oauth/token")
@@ -229,7 +239,7 @@ async fn social_grant_with_google_rejects_an_invalid_provider_token(
     app: Application,
 ) -> laravel::Result<()> {
     let _http = client::fake().with(
-        "googleapis.com/oauth2/v2/userinfo",
+        "oauth2.googleapis.com/tokeninfo*",
         client::response().status(401).json(json!({})),
     );
 
@@ -430,6 +440,204 @@ async fn social_grant_with_apple_ignores_key_without_kid(app: Application) -> la
 
     response.assert_status(200);
     response.assert_json(json!({ "token_type": "Bearer" }));
+
+    Ok(())
+}
+
+/// --- Putaran ketiga review (2026-12-02): audience Google dicek,
+/// ambil-ulang JWKS dibatasi, token endpoint di-throttle ---
+
+#[laravel::test(app = create)]
+async fn social_grant_with_google_rejects_token_for_another_app(
+    app: Application,
+) -> laravel::Result<()> {
+    // tokeninfo bilang token ini diterbitkan untuk aplikasi lain,
+    // sementara userinfo akan mengembalikan profil yang valid — grant
+    // harus menolak sebelum memanggil userinfo.
+    let http = client::fake()
+        .with(
+            "oauth2.googleapis.com/tokeninfo*",
+            json!({
+                "aud": "aplikasi-lain",
+                "expires_in": "3600",
+            }),
+        )
+        .with(
+            "googleapis.com/oauth2/v2/userinfo",
+            json!({
+                "id": "google-123",
+                "email": "taylor@laravel.com",
+                "verified_email": true,
+                "name": "Taylor Otwell",
+            }),
+        );
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "google"),
+            ("access_token", "google-access-token"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+    assert_eq!(
+        http.sent()
+            .into_iter()
+            .filter(|request| request.url().contains("userinfo"))
+            .count(),
+        0,
+        "userinfo tidak boleh dipanggil bila audience tokeninfo salah"
+    );
+
+    Ok(())
+}
+
+/// ID token Google yang benar-benar ditandatangani kunci test.
+fn signed_google_id_token(private_key: &RsaPrivateKey) -> String {
+    let header = URL_SAFE_NO_PAD.encode(json!({ "alg": "RS256", "kid": "test-key" }).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": "google-client-id",
+            "sub": "google-123",
+            "email": "taylor@laravel.com",
+            "email_verified": true,
+            "name": "Taylor Otwell",
+            "exp": 2_000_000_000,
+        })
+        .to_string(),
+    );
+    let signing_input = format!("{header}.{payload}");
+    let signing_key = SigningKey::<Sha256>::new(private_key.clone());
+    let signature = signing_key.sign(signing_input.as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    format!("{signing_input}.{signature}")
+}
+
+fn google_jwks(public_key: &RsaPublicKey) -> serde_json::Value {
+    json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "test-key",
+            "use": "sig",
+            "alg": "RS256",
+            "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+        }],
+    })
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_google_accepts_id_token(app: Application) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
+    let (private_key, public_key) = test_keypair();
+    let http = client::fake().with("googleapis.com/oauth2/v3/certs", google_jwks(&public_key));
+
+    let id_token = signed_google_id_token(&private_key);
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "google"),
+            ("access_token", id_token.as_str()),
+        ]))
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+    assert_eq!(
+        http.sent()
+            .into_iter()
+            .filter(
+                |request| request.url().contains("tokeninfo") || request.url().contains("userinfo")
+            )
+            .count(),
+        0,
+        "ID token diverifikasi lewat JWKS saja, tanpa tokeninfo/userinfo"
+    );
+
+    app.assert_database_has(
+        "test_users",
+        json!({ "email": "taylor@laravel.com", "provider_id": "google-123" }),
+    )
+    .await;
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_apple_forced_refresh_is_rate_limited(
+    app: Application,
+) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
+    let (private_key, public_key) = test_keypair();
+    let http = client::fake().with(
+        "appleid.apple.com/auth/keys",
+        client::sequence()
+            .push(apple_jwks(&public_key))
+            .push(apple_jwks(&public_key)),
+    );
+
+    let valid = signed_apple_id_token(&private_key);
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "apple"),
+            ("access_token", valid.as_str()),
+        ]))
+        .await
+        .assert_status(200);
+
+    // Dua token palsu dengan `kid` acak, berurutan — seperti banjir.
+    for kid in ["kid-acak-1", "kid-acak-2"] {
+        let fake = signed_apple_id_token_with_kid(&private_key, kid);
+        app.post("/oauth/token")
+            .form(token_form(&[
+                ("grant_type", "social"),
+                ("provider", "apple"),
+                ("access_token", fake.as_str()),
+            ]))
+            .await
+            .assert_json(json!({ "error": "invalid_grant" }));
+    }
+    let jwks_requests = http
+        .sent()
+        .into_iter()
+        .filter(|request| request.url().contains("auth/keys"))
+        .count();
+    assert_eq!(
+        jwks_requests, 2,
+        "ambil-ulang paksa paling sering sekali per 30 detik: 1 awal + 1 paksa"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn token_endpoint_is_throttled(app: Application) -> laravel::Result<()> {
+    // 30 request pertama lolos ke handler (invalid_grant karena user
+    // tidak ada); request ke-31 ditolak throttle sebelum handler.
+    for _ in 0..30 {
+        app.post("/oauth/token")
+            .form(token_form(&[
+                ("grant_type", "password"),
+                ("username", "tidak-ada@example.com"),
+                ("password", "salah"),
+            ]))
+            .await
+            .assert_json(json!({ "error": "invalid_grant" }));
+    }
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", "tidak-ada@example.com"),
+            ("password", "salah"),
+        ]))
+        .await
+        .assert_status(429);
 
     Ok(())
 }

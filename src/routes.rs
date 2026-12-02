@@ -1,5 +1,6 @@
 use laravel::auth::Authenticatable;
 use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 use crate::handlers::{authorize, device, management, token};
@@ -22,9 +23,13 @@ use crate::handlers::{authorize, device, management, token};
 /// dari CSRF, seperti di upstream (`routes/web.php` memakai
 /// `withoutMiddleware(VerifyCsrfToken::class)` untuk endpoint itu).
 pub fn oauth<U: Authenticatable<Id = i64>>(route: &mut Router) {
-    // Token endpoint: semua grant.
+    // Token endpoint: semua grant. Dibatasi 30 request/menit per IP
+    // (bucket sendiri, supaya tidak berbagi kuota dengan rute lain) —
+    // tanpa ini, percobaan tebak password dan token palsu bisa
+    // membanjiri server dan memicu rate limit Google/Apple.
     route
         .post("/oauth/token", token::token)
+        .middleware(Throttle::per_minute(30).bucket("oauth-token"))
         .without_middleware::<PreventRequestForgery>();
 
     // Authorization code + PKCE.

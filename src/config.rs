@@ -73,4 +73,18 @@ pub struct PassportConfig {
     /// `APPLE_CLIENT_ID` (bundle ID iOS) selalu diterima.
     #[env("APPLE_AUDIENCES")]
     pub apple_audiences: Option<String>,
+
+    /// Client ID Google untuk grant `social` (dipakai sebagai `aud`
+    /// saat memverifikasi ID token Google, dan saat mengecek audience
+    /// access token lewat tokeninfo). Wajib bila grant `social` Google
+    /// dipakai — tanpa ini tidak ada cara memastikan token diterbitkan
+    /// untuk aplikasi kita (serangan token substitution).
+    #[env("GOOGLE_CLIENT_ID")]
+    pub google_client_id: Option<String>,
+
+    /// Audience tambahan untuk grant `social` Google (dipisah koma),
+    /// mis. client ID Android + iOS. `GOOGLE_CLIENT_ID` selalu
+    /// diterima.
+    #[env("GOOGLE_AUDIENCES")]
+    pub google_audiences: Option<String>,
 }

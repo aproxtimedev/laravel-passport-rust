@@ -18,17 +18,54 @@ use crate::user_store::{PassportUser, UserStore};
 /// Apple di PHP memakai 3 detik; 5 detik memberi ruang lebih.
 pub const CLOCK_SKEW_LEEWAY: i64 = 5;
 
-/// Masa berlaku cache JWKS Apple (detik) — sama seperti PHP yang
-/// menyimpan kunci Apple di cache 5 menit.
+/// Masa berlaku cache JWKS Google/Apple (detik) — sama seperti PHP
+/// yang menyimpan kunci Apple di cache 5 menit.
 pub const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Verifikasi token akses Google lewat userinfo, lalu cari/buat user.
+/// Verifikasi token Google lewat grant `social`, lalu cari/buat user.
 /// Token yang tidak valid menghasilkan `None` (pemanggil membalas
 /// `invalid_grant`).
+///
+/// ID token (JWT) diverifikasi terhadap JWKS Google (`iss`/`aud`/
+/// `exp` dicek). Access token opaque dicek audience-nya lewat
+/// tokeninfo — userinfo saja tidak cukup, karena ia menerima token
+/// yang diterbitkan untuk aplikasi lain (serangan token substitution).
 pub async fn google_user(
     store: &dyn UserStore,
     provider_token: &str,
+    audiences: &[&str],
 ) -> laravel::Result<Option<PassportUser>> {
+    if is_jwt_token(provider_token) {
+        let claims = match verify_rs256_id_token(
+            provider_token,
+            "https://www.googleapis.com/oauth2/v3/certs",
+            &["https://accounts.google.com", "accounts.google.com"],
+            audiences,
+        )
+        .await
+        {
+            Ok(claims) => claims,
+            Err(_) => return Ok(None),
+        };
+        let Some(sub) = claims["sub"].as_str() else {
+            return Ok(None);
+        };
+        let email = claims["email"].as_str();
+        let email_verified = match claims.get("email_verified") {
+            Some(Value::Bool(verified)) => *verified,
+            Some(Value::String(verified)) => verified == "true",
+            _ => false,
+        };
+        let verified_email = if email_verified { email } else { None };
+        return store
+            .find_or_create_social("google", sub, verified_email, claims["name"].as_str())
+            .await;
+    }
+
+    if !google_access_token_audience_ok(provider_token, audiences).await {
+        return Ok(None);
+    }
+
     #[derive(Deserialize)]
     struct GoogleUser {
         id: String,
@@ -68,6 +105,50 @@ pub async fn google_user(
         .await
 }
 
+/// Token berbentuk JWT bila punya 3 bagian dipisah titik dan cukup
+/// panjang — ID token Google/Apple selalu begitu, access token opaque
+/// (`ya29...`) tidak.
+fn is_jwt_token(token: &str) -> bool {
+    token.len() > 100 && token.split('.').count() == 3
+}
+
+/// Cek audience access token Google lewat tokeninfo: `aud` harus
+/// salah satu client ID kita dan token belum kedaluwarsa.
+async fn google_access_token_audience_ok(token: &str, audiences: &[&str]) -> bool {
+    #[derive(Deserialize)]
+    struct TokenInfo {
+        #[serde(default)]
+        aud: Option<String>,
+        // tokeninfo mengembalikan `expires_in` sebagai string ("3599").
+        #[serde(default)]
+        expires_in: Option<Value>,
+    }
+
+    let Ok(response) = client::get("https://oauth2.googleapis.com/tokeninfo")
+        .query([("access_token", token)])
+        .accept_json()
+        .ensure_successful()
+        .await
+    else {
+        return false;
+    };
+    let Ok(info) = response.json::<TokenInfo>() else {
+        return false;
+    };
+    let Some(aud) = info.aud.as_deref() else {
+        return false;
+    };
+    if !audiences.contains(&aud) {
+        return false;
+    }
+    let expires_in = match info.expires_in {
+        Some(Value::String(ref seconds)) => seconds.parse::<i64>().unwrap_or(0),
+        Some(Value::Number(ref seconds)) => seconds.as_i64().unwrap_or(0),
+        _ => 0,
+    };
+    expires_in > 0
+}
+
 /// Verifikasi ID token Apple dari aplikasi mobile: signature diperiksa
 /// terhadap JWKS Apple (token dari client tidak boleh dipercaya begitu
 /// saja), lalu `iss`/`aud`/`exp` dicek. Berbeda dengan handler web
@@ -78,7 +159,14 @@ pub async fn apple_user(
     id_token: &str,
     audiences: &[&str],
 ) -> laravel::Result<Option<PassportUser>> {
-    let claims = match verify_apple_id_token(id_token, audiences).await {
+    let claims = match verify_rs256_id_token(
+        id_token,
+        "https://appleid.apple.com/auth/keys",
+        &["https://appleid.apple.com"],
+        audiences,
+    )
+    .await
+    {
         Ok(claims) => claims,
         Err(_) => return Ok(None),
     };
@@ -100,7 +188,17 @@ pub async fn apple_user(
         .await
 }
 
-async fn verify_apple_id_token(id_token: &str, audiences: &[&str]) -> laravel::Result<Value> {
+/// Verifikasi ID token RS256 (Google/Apple): signature diperiksa
+/// terhadap JWKS provider (token dari client tidak boleh dipercaya
+/// begitu saja), lalu `iss`/`aud`/`exp` dicek. `iss` harus salah satu
+/// dari `issuers`, dan `aud` (string atau array) harus menyinggung
+/// salah satu dari `audiences`.
+async fn verify_rs256_id_token(
+    id_token: &str,
+    jwks_url: &str,
+    issuers: &[&str],
+    audiences: &[&str],
+) -> laravel::Result<Value> {
     let mut parts = id_token.split('.');
     let (Some(header), Some(payload), Some(signature)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -123,14 +221,14 @@ async fn verify_apple_id_token(id_token: &str, audiences: &[&str]) -> laravel::R
         .as_str()
         .ok_or_else(|| laravel::abort(502))?;
 
-    let jwks = fetch_apple_jwks(false).await?;
+    let jwks = fetch_jwks(jwks_url, false).await?;
     let key = match jwks.keys.iter().find(|key| key.kid.as_deref() == Some(kid)) {
         Some(key) => key.clone(),
         None => {
-            // Apple mungkin baru merotasi kunci: ambil JWKS segar sekali
-            // sebelum menolak token, supaya token dengan `kid` baru tidak
-            // ditolak sampai cache 5 menit kedaluwarsa.
-            let fresh = fetch_apple_jwks(true).await?;
+            // Provider mungkin baru merotasi kunci: ambil JWKS segar
+            // sekali sebelum menolak token, supaya token dengan `kid`
+            // baru tidak ditolak sampai cache 5 menit kedaluwarsa.
+            let fresh = fetch_jwks(jwks_url, true).await?;
             fresh
                 .keys
                 .iter()
@@ -156,7 +254,11 @@ async fn verify_apple_id_token(id_token: &str, audiences: &[&str]) -> laravel::R
         .filter(Value::is_object)
         .ok_or_else(|| laravel::abort(502))?;
 
-    if claims.get("iss").and_then(Value::as_str) != Some("https://appleid.apple.com") {
+    if !claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .is_some_and(|iss| issuers.contains(&iss))
+    {
         return Err(laravel::abort(502));
     }
     let audience_ok = match claims.get("aud") {
@@ -236,28 +338,55 @@ impl Jwk {
 
 struct CachedJwks {
     fetched_at: Instant,
+    /// Kapan terakhir ambil-ulang paksa untuk URL ini. Tanpa ini,
+    /// token palsu dengan `kid` acak memicu satu request keluar ke
+    /// Google/Apple di setiap request — dibanjiri, server kita bisa
+    /// kena rate limit dan login yang sah ikut gagal.
+    last_forced_refresh: Option<Instant>,
     jwks: Jwks,
 }
+
+/// Jeda minimum antar ambil-ulang paksa JWKS per URL.
+pub const JWKS_FORCE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 static JWKS_CACHE: LazyLock<Mutex<HashMap<String, CachedJwks>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Ambil JWKS Apple, memakai cache 5 menit bila masih segar.
+/// Ambil JWKS, memakai cache 5 menit per URL bila masih segar.
 /// `force_refresh` melewati cache (dipakai saat `kid` tidak ditemukan,
-/// karena Apple mungkin baru merotasi kunci).
-async fn fetch_apple_jwks(force_refresh: bool) -> laravel::Result<Jwks> {
-    const URL: &str = "https://appleid.apple.com/auth/keys";
+/// karena provider mungkin baru merotasi kunci) — tapi paling sering
+/// sekali per 30 detik per URL: bila ambil-ulang sudah terjadi dalam
+/// jangka itu, JWKS cache dipakai lagi dan token ditolak tanpa
+/// request keluar.
+async fn fetch_jwks(url: &str, force_refresh: bool) -> laravel::Result<Jwks> {
     if !force_refresh
         && let Some(cached) = JWKS_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(URL)
+            .get(url)
             .filter(|cached| cached.fetched_at.elapsed() < JWKS_CACHE_TTL)
     {
         return Ok(cached.jwks.clone());
     }
 
-    let jwks: Jwks = client::get(URL)
+    if force_refresh {
+        let mut cache = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get_mut(url) {
+            if let Some(last) = entry.last_forced_refresh
+                && last.elapsed() < JWKS_FORCE_REFRESH_MIN_INTERVAL
+            {
+                // Terlalu cepat sejak ambil-ulang terakhir: pakai
+                // JWKS cache — `kid` tetap tidak ketemu, jadi token
+                // ditolak tanpa request keluar.
+                return Ok(entry.jwks.clone());
+            }
+            entry.last_forced_refresh = Some(Instant::now());
+        }
+    }
+
+    let jwks: Jwks = client::get(url)
         .accept_json()
         .ensure_successful()
         .await?
@@ -266,9 +395,14 @@ async fn fetch_apple_jwks(force_refresh: bool) -> laravel::Result<Jwks> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(
-            URL.to_owned(),
+            url.to_owned(),
             CachedJwks {
                 fetched_at: Instant::now(),
+                last_forced_refresh: if force_refresh {
+                    Some(Instant::now())
+                } else {
+                    None
+                },
                 jwks: jwks.clone(),
             },
         );

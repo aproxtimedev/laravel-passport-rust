@@ -413,7 +413,21 @@ async fn social_grant(
         return Ok(error(StatusCode::BAD_REQUEST, "invalid_grant"));
     };
     let user = match provider.as_str() {
-        "google" => social::google_user(store.as_ref(), provider_token).await?,
+        "google" => {
+            let Some(google_client_id) = &config.google_client_id else {
+                return Ok(error(StatusCode::BAD_REQUEST, "invalid_grant"));
+            };
+            let mut audiences = vec![google_client_id.as_str()];
+            if let Some(extra) = &config.google_audiences {
+                audiences.extend(
+                    extra
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty()),
+                );
+            }
+            social::google_user(store.as_ref(), provider_token, &audiences).await?
+        }
         "apple" => {
             let Some(apple_client_id) = &config.apple_client_id else {
                 return Ok(error(StatusCode::BAD_REQUEST, "invalid_grant"));

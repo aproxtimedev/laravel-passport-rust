@@ -176,6 +176,8 @@ laravel passport:purge [--revoked] [--expired] [--hours 168]
 | `PASSPORT_DEVICE_VERIFICATION_URI` | `/oauth/device` | URL verifikasi device |
 | `APPLE_CLIENT_ID` | — | Client ID Apple (`aud` ID token, grant social) |
 | `APPLE_AUDIENCES` | — | Audience tambahan Apple (dipisah koma), mis. Services ID |
+| `GOOGLE_CLIENT_ID` | — | Client ID Google (`aud` ID token/tokeninfo, grant social) — wajib bila grant social Google dipakai |
+| `GOOGLE_AUDIENCES` | — | Audience tambahan Google (dipisah koma), mis. client ID Android + iOS |
 
 ## Perbedaan dari upstream
 
@@ -189,12 +191,18 @@ laravel passport:purge [--revoked] [--expired] [--hours 168]
 - **Tanpa frontend Vue.** Halaman consent/device adalah HTML sederhana
   dari crate (tanpa template engine); aplikasi boleh menggantinya
   dengan menulis handler sendiri memakai `tokens`/`clients`.
-- **Grant `social` tambahan** (Google via userinfo, Apple via
-  verifikasi signature ID token terhadap JWKS) — bukan bagian upstream.
-  JWKS Apple di-cache 5 menit (diambil ulang sekali bila `kid` token
-  tidak ditemukan, untuk rotasi kunci); `aud` menerima
-  `APPLE_CLIENT_ID` plus `APPLE_AUDIENCES`; `exp` wajib dan selisih
-  jam ditoleransi 5 detik.
+- **Grant `social` tambahan** (Google/Apple) — bukan bagian upstream.
+  ID token (JWT) diverifikasi signature-nya terhadap JWKS
+  (`iss`/`aud`/`exp` dicek, `exp` wajib, selisih jam ditoleransi 5
+  detik); access token Google dicek audience-nya lewat tokeninfo
+  sebelum userinfo dipanggil — token yang diterbitkan untuk aplikasi
+  lain ditolak (tanpa ini, userinfo menerima token aplikasi mana pun).
+  JWKS di-cache 5 menit (diambil ulang sekali bila `kid` token tidak
+  ditemukan, untuk rotasi kunci — tapi paling sering sekali per 30
+  detik per URL, supaya banjir token palsu tidak memicu request keluar
+  terus-menerus); `aud` menerima client ID utama plus
+  `APPLE_AUDIENCES`/`GOOGLE_AUDIENCES`. `POST /oauth/token` dibatasi
+  30 request/menit per IP (bucket `oauth-token`).
 - **Tanpa client stateless (UUID5)** dan tanpa implicit grant
   (upstream menonaktifkannya secara default).
 - **Tanpa transient-token cookie endpoint** (`TransientTokenController`
