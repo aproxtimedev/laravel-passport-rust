@@ -191,8 +191,10 @@ laravel passport:purge [--revoked] [--expired] [--hours 168]
   dengan menulis handler sendiri memakai `tokens`/`clients`.
 - **Grant `social` tambahan** (Google via userinfo, Apple via
   verifikasi signature ID token terhadap JWKS) — bukan bagian upstream.
-  JWKS Apple di-cache 5 menit; `aud` menerima `APPLE_CLIENT_ID` plus
-  `APPLE_AUDIENCES`; `exp` wajib dan selisih jam ditoleransi 5 detik.
+  JWKS Apple di-cache 5 menit (diambil ulang sekali bila `kid` token
+  tidak ditemukan, untuk rotasi kunci); `aud` menerima
+  `APPLE_CLIENT_ID` plus `APPLE_AUDIENCES`; `exp` wajib dan selisih
+  jam ditoleransi 5 detik.
 - **Tanpa client stateless (UUID5)** dan tanpa implicit grant
   (upstream menonaktifkannya secara default).
 - **Tanpa transient-token cookie endpoint** (`TransientTokenController`

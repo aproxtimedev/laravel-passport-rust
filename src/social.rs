@@ -123,12 +123,22 @@ async fn verify_apple_id_token(id_token: &str, audiences: &[&str]) -> laravel::R
         .as_str()
         .ok_or_else(|| laravel::abort(502))?;
 
-    let jwks = fetch_apple_jwks().await?;
-    let key = jwks
-        .keys
-        .iter()
-        .find(|key| key.kid == kid)
-        .ok_or_else(|| laravel::abort(502))?;
+    let jwks = fetch_apple_jwks(false).await?;
+    let key = match jwks.keys.iter().find(|key| key.kid.as_deref() == Some(kid)) {
+        Some(key) => key.clone(),
+        None => {
+            // Apple mungkin baru merotasi kunci: ambil JWKS segar sekali
+            // sebelum menolak token, supaya token dengan `kid` baru tidak
+            // ditolak sampai cache 5 menit kedaluwarsa.
+            let fresh = fetch_apple_jwks(true).await?;
+            fresh
+                .keys
+                .iter()
+                .find(|key| key.kid.as_deref() == Some(kid))
+                .ok_or_else(|| laravel::abort(502))?
+                .clone()
+        }
+    };
     let public_key = key.rsa_public_key().ok_or_else(|| laravel::abort(502))?;
     let signature_bytes = URL_SAFE_NO_PAD
         .decode(signature)
@@ -195,7 +205,11 @@ struct Jwks {
 
 #[derive(Debug, Clone, Deserialize)]
 struct Jwk {
-    kid: String,
+    /// ID kunci. Opsional: satu entri JWKS tanpa `kid` tidak boleh
+    /// membuat parsing seluruh daftar kunci gagal (entri itu dilewati
+    /// saat mencari kunci, karena tidak bisa dicocokkan).
+    #[serde(default)]
+    kid: Option<String>,
     /// Jenis kunci. Kunci non-RSA dilewati saat verifikasi (lihat
     /// [`Jwk::rsa_public_key`]) — `n`/`e` yang tidak ada tidak boleh
     /// membuat parsing seluruh daftar kunci gagal.
@@ -229,13 +243,16 @@ static JWKS_CACHE: LazyLock<Mutex<HashMap<String, CachedJwks>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Ambil JWKS Apple, memakai cache 5 menit bila masih segar.
-async fn fetch_apple_jwks() -> laravel::Result<Jwks> {
+/// `force_refresh` melewati cache (dipakai saat `kid` tidak ditemukan,
+/// karena Apple mungkin baru merotasi kunci).
+async fn fetch_apple_jwks(force_refresh: bool) -> laravel::Result<Jwks> {
     const URL: &str = "https://appleid.apple.com/auth/keys";
-    if let Some(cached) = JWKS_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(URL)
-        .filter(|cached| cached.fetched_at.elapsed() < JWKS_CACHE_TTL)
+    if !force_refresh
+        && let Some(cached) = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(URL)
+            .filter(|cached| cached.fetched_at.elapsed() < JWKS_CACHE_TTL)
     {
         return Ok(cached.jwks.clone());
     }

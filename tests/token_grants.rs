@@ -328,10 +328,14 @@ fn test_keypair() -> (RsaPrivateKey, RsaPublicKey) {
 }
 
 fn apple_jwks(public_key: &RsaPublicKey) -> serde_json::Value {
+    apple_jwks_with_kid(public_key, "test-key")
+}
+
+fn apple_jwks_with_kid(public_key: &RsaPublicKey, kid: &str) -> serde_json::Value {
     json!({
         "keys": [{
             "kty": "RSA",
-            "kid": "test-key",
+            "kid": kid,
             "use": "sig",
             "alg": "RS256",
             "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
@@ -342,7 +346,11 @@ fn apple_jwks(public_key: &RsaPublicKey) -> serde_json::Value {
 
 /// ID token Apple yang benar-benar ditandatangani kunci test di atas.
 fn signed_apple_id_token(private_key: &RsaPrivateKey) -> String {
-    let header = URL_SAFE_NO_PAD.encode(json!({ "alg": "RS256", "kid": "test-key" }).to_string());
+    signed_apple_id_token_with_kid(private_key, "test-key")
+}
+
+fn signed_apple_id_token_with_kid(private_key: &RsaPrivateKey, kid: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(json!({ "alg": "RS256", "kid": kid }).to_string());
     let payload = URL_SAFE_NO_PAD.encode(
         json!({
             "iss": "https://appleid.apple.com",
@@ -359,4 +367,69 @@ fn signed_apple_id_token(private_key: &RsaPrivateKey) -> String {
     let signature = signing_key.sign(signing_input.as_bytes());
     let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
     format!("{signing_input}.{signature}")
+}
+
+/// --- Putaran kedua review (2026-12-02): refetch saat rotasi kunci
+/// dan entri JWKS tanpa `kid` ---
+
+#[laravel::test(app = create)]
+async fn social_grant_with_apple_refetches_jwks_when_kid_is_unknown(
+    app: Application,
+) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
+    let (_old_private, old_public) = test_keypair();
+    let (new_private, new_public) = test_keypair();
+    let _http = client::fake().with(
+        "appleid.apple.com/auth/keys",
+        client::sequence()
+            .push(apple_jwks_with_kid(&old_public, "test-key"))
+            .push(apple_jwks_with_kid(&new_public, "test-key-2")),
+    );
+
+    let id_token = signed_apple_id_token_with_kid(&new_private, "test-key-2");
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "apple"),
+            ("access_token", id_token.as_str()),
+        ]))
+        .await;
+
+    // Kunci baru ditemukan setelah JWKS diambil ulang (rotasi kunci).
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn social_grant_with_apple_ignores_key_without_kid(app: Application) -> laravel::Result<()> {
+    let _lock = JWKS_TEST_LOCK.lock().unwrap();
+    laravel_passport::social::clear_jwks_cache();
+    let (private_key, public_key) = test_keypair();
+    let (_other_private, other_public) = test_keypair();
+    let mut jwks = apple_jwks(&public_key);
+    let mut entry = apple_jwks(&other_public)["keys"][0].clone();
+    entry.as_object_mut().unwrap().remove("kid");
+    jwks["keys"].as_array_mut().unwrap().insert(0, entry);
+    let _http = client::fake().with("appleid.apple.com/auth/keys", jwks);
+
+    let id_token = signed_apple_id_token(&private_key);
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "social"),
+            ("provider", "apple"),
+            ("access_token", id_token.as_str()),
+        ]))
+        .await;
+
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+
+    Ok(())
 }
