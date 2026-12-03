@@ -1,26 +1,27 @@
 # laravel-passport
 
-Full rewrite dari [`laravel/passport`](https://github.com/laravel/passport)
-(PHP) untuk [Laravel Rust](https://laravel.com/rust/docs) 0.1.4:
-OAuth2 authorization server — token endpoint, authorization code +
-PKCE, device flow, scopes, clients, personal access token, bearer
-guard, management API, dan console command.
+A full rewrite of [`laravel/passport`](https://github.com/laravel/passport)
+(PHP) for [Laravel Rust](https://laravel.com/rust/docs) 0.1.4:
+an OAuth2 authorization server — token endpoint, authorization code +
+PKCE, device flow, scopes, clients, personal access tokens, bearer
+guard, management API, and console commands.
 
-Token di crate ini **opaque** (string acak) dan disimpan sebagai
-**SHA-256** di database — bukan JWT, jadi tidak ada kunci enkripsi.
-Grant `social` adalah tambahan di luar upstream (custom grant dari
-`coderello/laravel-passport-social-grant`, dipakai aplikasi mobile
-Budi: token Google/Apple diverifikasi dulu, baru Passport menerbitkan
-token).
+Tokens in this crate are **opaque** (random strings) and stored as
+**SHA-256** hashes in the database — not JWTs, so there are no
+encryption keys. The `social` grant is an addition beyond upstream (a
+custom grant from `coderello/laravel-passport-social-grant`, used by a
+first-party mobile app: Google/Apple tokens are verified first, then
+Passport issues a token).
 
-## Instalasi
+## Installation
 
 ```toml
 [dependencies]
 laravel-passport = { path = "../laravel-passport-rs" }
 ```
 
-Daftarkan provider di `src/app.rs` (config, migrasi, console command):
+Register the provider in `src/app.rs` (config, migrations, console
+commands):
 
 ```rust
 Application::configure()
@@ -29,9 +30,9 @@ Application::configure()
     })
 ```
 
-Daftarkan rute di group `web` (halaman authorize/device memakai
-login session, jadi provider tidak bisa mendaftarkannya sendiri —
-provider tidak mengenal model User aplikasi):
+Register the routes in the `web` group (the authorize/device pages
+use the login session, so the provider cannot register them itself —
+the provider does not know the application's User model):
 
 ```rust
 use laravel_passport::routes;
@@ -44,13 +45,13 @@ Application::configure()
     })
 ```
 
-Daftarkan guard + penyimpanan user di `src/app.rs`:
+Register the guard + user store in `src/app.rs`:
 
 ```rust
 use std::sync::Arc;
 use laravel_passport::user_store::{ApiTokens, UserLoader, UserStore};
 
-pub struct Users; // service aplikasi yang memuat model User
+pub struct Users; // application service that loads the User model
 
 #[async_trait]
 impl UserStore for Users { /* find_by_email / find_by_id / find_or_create_social */ }
@@ -72,7 +73,7 @@ Application::configure()
     })
 ```
 
-Lalu lindungi route dengan guard itu (pengganti `auth:passport`):
+Then protect routes with that guard (replaces `auth:passport`):
 
 ```rust
 use laravel::auth::Authenticate;
@@ -83,39 +84,39 @@ route.middleware(Authenticate::via::<ApiTokens<Users>>()).group(|route| {
 });
 ```
 
-Jalankan migrasi (`laravel migrate`) — tabel `oauth_clients`,
+Run migrations (`laravel migrate`) — the `oauth_clients`,
 `oauth_auth_codes`, `oauth_access_tokens`, `oauth_refresh_tokens`,
-`oauth_device_codes` dibuat oleh provider.
+and `oauth_device_codes` tables are created by the provider.
 
-## Grant & endpoint
+## Grants & endpoints
 
 | Grant | Endpoint |
 | --- | --- |
 | `password` | `POST /oauth/token` (username + password, `hash::check`) |
-| `client_credentials` | `POST /oauth/token` (tanpa refresh token, seperti upstream) |
-| `authorization_code` + PKCE S256/plain | `POST /oauth/token` (code sekali pakai, 10 menit) |
-| `refresh_token` | `POST /oauth/token` (rotasi, pasangan lama dicabut) |
+| `client_credentials` | `POST /oauth/token` (no refresh token, like upstream) |
+| `authorization_code` + PKCE S256/plain | `POST /oauth/token` (single-use code, 10 minutes) |
+| `refresh_token` | `POST /oauth/token` (rotation, old pair revoked) |
 | `urn:ietf:params:oauth:grant-type:device_code` | `POST /oauth/token` (polling: `authorization_pending` / `slow_down` / `expired_token`) |
-| `social` (tambahan, Google/Apple) | `POST /oauth/token` (`provider` + `access_token`) |
+| `social` (extra, Google/Apple) | `POST /oauth/token` (`provider` + `access_token`) |
 
-Halaman authorize & device:
+Authorize & device pages:
 
-| Endpoint | Keterangan |
+| Endpoint | Description |
 | --- | --- |
-| `GET /oauth/authorize` | Validasi client/redirect_uri/scope/PKCE; tamu diarahkan ke `PASSPORT_LOGIN_ROUTE`; tampilkan halaman consent |
-| `POST /oauth/authorize` | Approve (terbitkan auth code) / deny (`error=access_denied`); token sekali pakai di session |
-| `POST /oauth/device/code` | Minta `device_code` + `user_code` (10 menit, RFC 8628) |
-| `GET /oauth/device` | Halaman aktivasi (masukkan user code) |
-| `POST /oauth/device` | Setujui perangkat |
+| `GET /oauth/authorize` | Validates client/redirect_uri/scope/PKCE; guests are redirected to `PASSPORT_LOGIN_ROUTE`; shows the consent page |
+| `POST /oauth/authorize` | Approve (issues an auth code) / deny (`error=access_denied`); single-use token in the session |
+| `POST /oauth/device/code` | Requests a `device_code` + `user_code` (10 minutes, RFC 8628) |
+| `GET /oauth/device` | Activation page (enter the user code) |
+| `POST /oauth/device` | Approves the device |
 
-Management API (bearer token milik user yang login):
+Management API (with the logged-in user's bearer token):
 
 - `GET /oauth/clients`, `POST /oauth/clients`, `PUT /oauth/clients/{id}`, `DELETE /oauth/clients/{id}`
 - `GET /oauth/tokens`, `DELETE /oauth/tokens/{id}`
 - `GET /oauth/scopes`
 - `GET /oauth/personal-access-tokens`, `POST /oauth/personal-access-tokens`, `DELETE /oauth/personal-access-tokens/{id}`
 
-Error mengikuti bentuk OAuth: `{"error": "invalid_client"}`,
+Errors follow the OAuth shape: `{"error": "invalid_client"}`,
 `invalid_grant`, `unsupported_grant_type`, `invalid_scope`,
 `authorization_pending`, `slow_down`, `expired_token`, `access_denied`.
 
@@ -125,128 +126,131 @@ Error mengikuti bentuk OAuth: `{"error": "invalid_client"}`,
 use laravel_passport::Passport;
 
 Passport::tokens_can(&[
-    ("read", "Membaca data"),
-    ("write", "Mengubah data"),
+    ("read", "Read data"),
+    ("write", "Modify data"),
 ]);
 
-// Scope turunan (token `user` boleh memakai `user:read`):
+// Inherited scopes (a `user` token may use `user:read`):
 Passport::with_inherited_scopes(true);
 ```
 
-Scope `*` adalah superuser (semua scope). `AccessToken::can(scope)`
-memeriksa scope token; client juga bisa dibatasi scope-nya
-(kolom `scopes` di `oauth_clients`, `NULL` = semua scope diizinkan).
+Scope `*` is a superuser (all scopes). `AccessToken::can(scope)`
+checks the token's scopes; clients can also be restricted to scopes
+(the `scopes` column in `oauth_clients`, `NULL` = all scopes allowed).
 
-Untuk membatasi route berdasarkan scope token (padanan middleware
-`CheckToken` / `CheckTokenForAnyScope` upstream), pakai middleware
-`check_token` / `check_token_for_any_scope` — 401 bila bearer token
-tidak ada/tidak valid/dicabut/kedaluwarsa atau tidak punya user
-(token client credentials ditolak), 403 bila scope kurang:
+To restrict routes by token scope (the upstream `CheckToken` /
+`CheckTokenForAnyScope` middleware equivalent), use the `check_token` /
+`check_token_for_any_scope` middleware — 401 when the bearer token is
+missing/invalid/revoked/expired or has no user (client credentials
+tokens are rejected), 403 when scopes are missing:
 
 ```rust
 use laravel_passport::middleware::{check_token, check_token_for_any_scope};
 
 route.get("/data", handler)
     .middleware(check_token(vec!["read".to_owned(), "write".to_owned()]));
-route.get("/data-atau", handler)
+route.get("/data-any", handler)
     .middleware(check_token_for_any_scope(vec!["read".to_owned(), "write".to_owned()]));
 ```
 
-## Personal access token
+## Personal access tokens
 
 ```rust
 use laravel_passport::personal::create_token;
 
-// Padanan `HasApiTokens::createToken()`:
-let result = create_token(user.id, "Token CLI", &["read".to_owned()]).await?;
-let token = result.access_token; // hanya terlihat sekali
+// Equivalent of `HasApiTokens::createToken()`:
+let result = create_token(user.id, "CLI Token", &["read".to_owned()]).await?;
+let token = result.access_token; // visible only once
 ```
 
-Client personal access harus dibuat dulu: `laravel passport:client --personal`.
+The personal access client must be created first:
+`laravel passport:client --personal`.
 
-## Console command
+## Console commands
 
 ```shell
 laravel passport:client [--personal] [--password] [--client-credentials]
     [--authorization-code] [--device] [--public] [--redirect-uri ...] [name]
-laravel passport:keys    # menjelaskan kenapa kunci tidak diperlukan
+laravel passport:keys    # explains why no keys are needed
 laravel passport:purge [--revoked] [--expired] [--hours 168]
 ```
 
-## Konfigurasi (`.env`)
+## Configuration (`.env`)
 
-| Variabel | Default | Keterangan |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `PASSPORT_CLIENT_ID` / `PASSPORT_CLIENT_SECRET` | — | Client first-party env (flow lama mobile: `POST /api/login` → `/oauth/token`) |
-| `PASSPORT_PERSONAL_ACCESS_CLIENT_ID` | — | Client personal access |
-| `PASSPORT_PASSWORD_CLIENT_ID` | — | Client password grant (database) |
-| `PASSPORT_TOKEN_TTL` | `31536000` (1 tahun) | Masa berlaku access token (detik) |
-| `PASSPORT_REFRESH_TOKEN_TTL` | `31536000` | Masa berlaku refresh token |
-| `PASSPORT_PERSONAL_ACCESS_TOKEN_TTL` | `31536000` | Masa berlaku personal access token |
-| `PASSPORT_CLIENT_CREDENTIALS_TOKEN_TTL` | `31536000` | Masa berlaku token client credentials |
-| `PASSPORT_AUTH_CODE_TTL` | `600` | Masa berlaku auth code |
-| `PASSPORT_DEVICE_CODE_TTL` | `600` | Masa berlaku device code |
-| `PASSPORT_DEVICE_CODE_INTERVAL` | `5` | Jeda minimum polling device (detik) |
-| `PASSPORT_LOGIN_ROUTE` | `/login` | Route login aplikasi |
-| `PASSPORT_DEVICE_VERIFICATION_URI` | `/oauth/device` | URL verifikasi device |
-| `APPLE_CLIENT_ID` | — | Client ID Apple (`aud` ID token, grant social) |
-| `APPLE_AUDIENCES` | — | Audience tambahan Apple (dipisah koma), mis. Services ID |
-| `GOOGLE_CLIENT_ID` | — | Client ID Google (`aud` ID token/tokeninfo, grant social) — wajib bila grant social Google dipakai |
-| `GOOGLE_AUDIENCES` | — | Audience tambahan Google (dipisah koma), mis. client ID Android + iOS |
+| `PASSPORT_CLIENT_ID` / `PASSPORT_CLIENT_SECRET` | — | First-party env client (legacy mobile flow: `POST /api/login` → `/oauth/token`) |
+| `PASSPORT_PERSONAL_ACCESS_CLIENT_ID` | — | Personal access client |
+| `PASSPORT_PASSWORD_CLIENT_ID` | — | Password grant client (database) |
+| `PASSPORT_TOKEN_TTL` | `31536000` (1 year) | Access token lifetime (seconds) |
+| `PASSPORT_REFRESH_TOKEN_TTL` | `31536000` | Refresh token lifetime |
+| `PASSPORT_PERSONAL_ACCESS_TOKEN_TTL` | `31536000` | Personal access token lifetime |
+| `PASSPORT_CLIENT_CREDENTIALS_TOKEN_TTL` | `31536000` | Client credentials token lifetime |
+| `PASSPORT_AUTH_CODE_TTL` | `600` | Auth code lifetime |
+| `PASSPORT_DEVICE_CODE_TTL` | `600` | Device code lifetime |
+| `PASSPORT_DEVICE_CODE_INTERVAL` | `5` | Minimum device polling interval (seconds) |
+| `PASSPORT_LOGIN_ROUTE` | `/login` | Application login route |
+| `PASSPORT_DEVICE_VERIFICATION_URI` | `/oauth/device` | Device verification URL |
+| `APPLE_CLIENT_ID` | — | Apple client ID (ID token `aud`, social grant) |
+| `APPLE_AUDIENCES` | — | Extra Apple audiences (comma-separated), e.g. a Services ID |
+| `GOOGLE_CLIENT_ID` | — | Google client ID (ID token/tokeninfo `aud`, social grant) — required when the Google social grant is used |
+| `GOOGLE_AUDIENCES` | — | Extra Google audiences (comma-separated), e.g. Android + iOS client IDs |
 
-## Perbedaan dari upstream
+## Differences from upstream
 
-- **Tanpa JWT / tanpa kunci.** Upstream memakai JWT yang
-  ditandatangani kunci RSA (`passport:keys`). Crate ini memakai token
-  opaque acak yang disimpan sebagai SHA-256 — tidak ada yang perlu
-  ditandatangani, jadi `passport:keys` hanya menjelaskan hal ini.
-- **Secret client disimpan SHA-256**, bukan bcrypt (upstream memakai
-  bcrypt untuk secret; SHA-256 cukup karena secret acak 40 karakter
-  dan perbandingan waktu-konstan).
-- **Tanpa frontend Vue.** Halaman consent/device adalah HTML sederhana
-  dari crate (tanpa template engine); aplikasi boleh menggantinya
-  dengan menulis handler sendiri memakai `tokens`/`clients`.
-- **Grant `social` tambahan** (Google/Apple) — bukan bagian upstream.
-  ID token (JWT) diverifikasi signature-nya terhadap JWKS
-  (`iss`/`aud`/`exp` dicek, `exp` wajib, selisih jam ditoleransi 5
-  detik); access token Google dicek audience-nya lewat tokeninfo
-  sebelum userinfo dipanggil — token yang diterbitkan untuk aplikasi
-  lain ditolak (tanpa ini, userinfo menerima token aplikasi mana pun).
-  JWKS di-cache 5 menit (diambil ulang sekali bila `kid` token tidak
-  ditemukan, untuk rotasi kunci — tapi paling sering sekali per 30
-  detik per URL, supaya banjir token palsu tidak memicu request keluar
-  terus-menerus); `aud` menerima client ID utama plus
-  `APPLE_AUDIENCES`/`GOOGLE_AUDIENCES`. `POST /oauth/token` dibatasi
-  30 request/menit per IP (bucket `oauth-token`).
-- **Tanpa client stateless (UUID5)** dan tanpa implicit grant
-  (upstream menonaktifkannya secara default).
-- **Tanpa transient-token cookie endpoint** (`TransientTokenController`
-  / `ApiTokenCookieFactory` — fitur cookie frontend SPA, tidak relevan
-  untuk API mobile).
-- **Owner client bukan polimorfik**: `user_id` i64 biasa, bukan
+- **No JWT / no keys.** Upstream uses RSA-signed JWTs
+  (`passport:keys`). This crate uses random opaque tokens stored as
+  SHA-256 — nothing needs signing, so `passport:keys` only explains
+  this.
+- **Client secrets are stored as SHA-256**, not bcrypt (upstream uses
+  bcrypt for secrets; SHA-256 is enough because secrets are random
+  40-character strings compared in constant time).
+- **No Vue frontend.** The consent/device pages are simple HTML from
+  the crate (no template engine); applications may replace them by
+  writing their own handlers using `tokens`/`clients`.
+- **Extra `social` grant** (Google/Apple) — not part of upstream. ID
+  tokens (JWTs) have their signature verified against JWKS
+  (`iss`/`aud`/`exp` are checked, `exp` is required, clock skew is
+  tolerated by 5 seconds); Google access tokens have their audience
+  checked via tokeninfo before userinfo is called — tokens issued to
+  another application are rejected (without this, userinfo would
+  accept any application's token). JWKS is cached for 5 minutes
+  (refetched once when a token's `kid` is not found, for key rotation
+  — but at most once per 30 seconds per URL, so a flood of fake tokens
+  cannot trigger endless outbound requests); `aud` accepts the primary
+  client ID plus `APPLE_AUDIENCES`/`GOOGLE_AUDIENCES`.
+  `POST /oauth/token` is limited to 30 requests/minute per IP (bucket
+  `oauth-token`).
+- **No stateless clients (UUID5)** and no implicit grant (upstream
+  disables it by default).
+- **No transient-token cookie endpoint** (`TransientTokenController` /
+  `ApiTokenCookieFactory` — an SPA frontend cookie feature, not
+  relevant for a mobile API).
+- **Client owner is not polymorphic**: a plain `user_id` i64, not
   `clientable_type`/`clientable_id`.
-- **Token client credentials tidak punya user** — guard `ApiTokens`
-  menolaknya (pakai `tokens::current_token` bila route menerima token
-  client credentials).
-- **Auth code / device code disimpan hashed** (SHA-256), seperti token.
+- **Client credentials tokens have no user** — the `ApiTokens` guard
+  rejects them (use `tokens::current_token` when a route accepts
+  client credentials tokens).
+- **Auth codes / device codes are stored hashed** (SHA-256), like
+  tokens.
 
-## Menjalankan test
+## Running tests
 
-Test memakai Postgres lokal (database `passport_test`, dibuat sekali
-di luar crate):
+Tests use a local Postgres (database `passport_test`, created once
+outside the crate):
 
 ```sql
 CREATE ROLE passport_test LOGIN PASSWORD 'passport_test' CREATEDB;
 CREATE DATABASE passport_test OWNER passport_test;
 ```
 
-Lalu:
+Then:
 
 ```shell
 cargo test
 ```
 
-`.env.testing` di crate sudah mengarah ke database itu
+The crate's `.env.testing` already points at that database
 (`DATABASE_URL=postgres://passport_test:passport_test@127.0.0.1:5432/passport_test`).
-`refresh_database` membuat salinan bernomor per test, jadi test
-berjalan paralel dan saling terisolasi.
+`refresh_database` creates a numbered copy per test, so tests run in
+parallel and stay isolated.
