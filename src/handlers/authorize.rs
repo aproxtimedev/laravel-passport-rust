@@ -189,6 +189,15 @@ struct ValidatedRequest {
     scopes: Vec<String>,
 }
 
+/// `code_challenge` mengikuti RFC-7636: 43-128 karakter dari
+/// `A-Z a-z 0-9 - . _ ~`.
+fn valid_code_challenge(challenge: &str) -> bool {
+    (43..=128).contains(&challenge.len())
+        && challenge
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+}
+
 async fn validate_request(
     query: &AuthorizeQuery,
 ) -> Result<ValidatedRequest, (StatusCode, String)> {
@@ -203,6 +212,20 @@ async fn validate_request(
     };
     if !client.has_grant_type("authorization_code") {
         return Err(bad("Client tidak diizinkan memakai authorization code."));
+    }
+
+    // Client public (tanpa secret) wajib memakai PKCE: tanpa
+    // code_challenge, permintaan ditolak — seperti upstream
+    // (`testRequireCodeChallenge`).
+    if client.secret.is_none() && query.code_challenge.as_deref().is_none_or(str::is_empty) {
+        return Err(bad("Client public wajib mengirim code_challenge (PKCE)."));
+    }
+    if let Some(challenge) = &query.code_challenge
+        && !valid_code_challenge(challenge)
+    {
+        return Err(bad(
+            "code_challenge harus mengikuti RFC-7636 (43-128 karakter).",
+        ));
     }
 
     let redirect_uri = match &query.redirect_uri {

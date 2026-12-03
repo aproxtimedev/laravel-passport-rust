@@ -14,6 +14,7 @@ use laravel::time::Timestamp;
 use laravel::{Application, model as laravel_model};
 use serde_json::json;
 
+use laravel_passport::middleware::{check_token, check_token_for_any_scope};
 use laravel_passport::provider::PassportServiceProvider;
 use laravel_passport::routes;
 use laravel_passport::user_store::{ApiTokens, PassportUser, UserLoader, UserStore};
@@ -114,6 +115,12 @@ async fn me(
     laravel::http::Json(json!({ "id": user.id, "email": user.email }))
 }
 
+/// Route untuk menguji middleware CheckToken (lihat
+/// tests/scope_middleware.rs): mengembalikan 200 bila lolos.
+async fn check_ok() -> laravel::http::Json<serde_json::Value> {
+    laravel::http::Json(json!({ "ok": true }))
+}
+
 pub fn create() -> Application {
     configure().create()
 }
@@ -154,7 +161,24 @@ pub fn configure() -> ApplicationBuilder {
                     .group(|route| {
                         // Group api sudah berprefix `/api`.
                         route.get("/me", me);
+                        // Guard + CheckToken (padanan route `/guarded` di
+                        // upstream CheckTokenTest).
+                        route
+                            .get("/check-token-guarded", check_ok)
+                            .middleware(check_token(vec!["read".to_owned()]));
                     });
+                // CheckToken tanpa guard (padanan route `/bearer` di
+                // upstream CheckTokenTest): middleware membaca bearer
+                // token sendiri.
+                route
+                    .get("/check-token", check_ok)
+                    .middleware(check_token(vec!["read".to_owned(), "write".to_owned()]));
+                route
+                    .get("/check-any-scope", check_ok)
+                    .middleware(check_token_for_any_scope(vec![
+                        "read".to_owned(),
+                        "write".to_owned(),
+                    ]));
             });
         })
         .with_migrations(laravel::db::migrations!("tests/migrations"))

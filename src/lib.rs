@@ -19,11 +19,14 @@
 //!   sediakan [`user_store::UserStore`] + [`user_store::UserLoader`]
 //!   untuk model User aplikasi.
 //! - Daftarkan scope dengan [`scopes::Passport::tokens_can`].
+//! - Lindungi route dengan scope lewat
+//!   [`middleware::check_token`] / [`middleware::check_token_for_any_scope`].
 
 pub mod clients;
 pub mod commands;
 pub mod config;
 pub mod handlers;
+pub mod middleware;
 pub mod models;
 pub mod personal;
 pub mod provider;

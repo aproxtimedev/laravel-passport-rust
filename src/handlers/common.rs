@@ -12,8 +12,10 @@ pub fn error(status: StatusCode, error: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": error })))
 }
 
+/// Client tidak dikenal / secret salah. Upstream (League) membalas
+/// 401 untuk kegagalan autentikasi client.
 pub fn invalid_client() -> (StatusCode, Json<Value>) {
-    error(StatusCode::BAD_REQUEST, "invalid_client")
+    error(StatusCode::UNAUTHORIZED, "invalid_client")
 }
 
 /// Client yang terotentikasi, beserta apakah ia client env first-party

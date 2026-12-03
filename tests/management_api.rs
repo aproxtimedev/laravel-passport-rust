@@ -7,6 +7,7 @@ use common::{create, make_user, password_tokens};
 use laravel_passport::clients::ClientRepository;
 use laravel_passport::personal::create_token;
 use laravel_passport::scopes::Passport;
+use laravel_passport::tokens;
 
 #[laravel::test(app = create)]
 async fn management_requires_bearer_token(app: Application) -> laravel::Result<()> {
@@ -212,6 +213,136 @@ async fn personal_access_token_with_unknown_scope_is_rejected(
         .json(json!({ "name": "Token Buruk", "scopes": ["tidak-ada"] }))
         .await
         .assert_status(400);
+
+    Ok(())
+}
+
+/// --- Perdalam management API (padanan upstream ClientControllerTest,
+/// PersonalAccessTokenControllerTest, AuthorizedAccessTokenControllerTest) ---
+
+#[laravel::test(app = create)]
+async fn client_create_requires_name(app: Application) -> laravel::Result<()> {
+    // Padanan `ClientControllerTest::test_clients_require_valid_attributes`:
+    // nama kosong ditolak 422.
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+
+    app.post("/oauth/clients")
+        .token(&access_token)
+        .json(json!({ "name": "" }))
+        .await
+        .assert_status(422);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_create_public_returns_null_secret(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+
+    let response = app
+        .post("/oauth/clients")
+        .token(&access_token)
+        .json(json!({
+            "name": "Client Public",
+            "redirect_uris": ["https://client.example/callback"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "public": true,
+        }))
+        .await;
+    response.assert_status(201);
+    response.assert_json_path("secret", serde_json::Value::Null);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_update_other_user_returns_404(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+
+    let (other, _) = ClientRepository::create_authorization_code_grant_client(
+        "Milik Orang Lain",
+        &["https://other.example/callback".to_owned()],
+        true,
+        Some(9999),
+        false,
+    )
+    .await?;
+
+    app.put(format!("/oauth/clients/{}", other.id))
+        .token(&access_token)
+        .json(json!({ "name": "Diambil Alih" }))
+        .await
+        .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn token_list_hides_revoked_tokens(app: Application) -> laravel::Result<()> {
+    // Padanan `AuthorizedAccessTokenControllerTest`: daftar token hanya
+    // menampilkan token yang masih aktif.
+    let user = make_user().await?;
+    let (pertama, _) = password_tokens(&app, &user.email).await;
+    let (kedua, _) = password_tokens(&app, &user.email).await;
+
+    app.get("/oauth/tokens")
+        .token(&pertama)
+        .await
+        .assert_json_count(2);
+
+    tokens::revoke_access_token(&tokens::hash_token(&pertama)).await?;
+
+    app.get("/oauth/tokens")
+        .token(&kedua)
+        .await
+        .assert_json_count(1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn token_delete_unknown_returns_404(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+
+    app.delete("/oauth/tokens/token-yang-tidak-ada")
+        .token(&access_token)
+        .await
+        .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn personal_token_create_requires_name(app: Application) -> laravel::Result<()> {
+    // Padanan `PersonalAccessTokenControllerTest::
+    // test_tokens_require_valid_attributes`: nama kosong ditolak 422.
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+    ClientRepository::create_personal_access_grant_client("Test Personal", None).await?;
+
+    app.post("/oauth/personal-access-tokens")
+        .token(&access_token)
+        .json(json!({ "name": "", "scopes": [] }))
+        .await
+        .assert_status(422);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn personal_token_delete_unknown_returns_404(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (access_token, _) = password_tokens(&app, &user.email).await;
+    ClientRepository::create_personal_access_grant_client("Test Personal", None).await?;
+
+    app.delete("/oauth/personal-access-tokens/token-yang-tidak-ada")
+        .token(&access_token)
+        .await
+        .assert_status(404);
 
     Ok(())
 }

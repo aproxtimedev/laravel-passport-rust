@@ -336,12 +336,41 @@ pub async fn purge(
     purge_revoked: bool,
     expired_before: Option<Timestamp>,
 ) -> laravel::Result<(u64, u64, u64, u64)> {
-    let access = purge_table("oauth_access_tokens", purge_revoked, expired_before).await?;
+    let access = purge_access_tokens(purge_revoked, expired_before).await?;
     let refresh = purge_table("oauth_refresh_tokens", purge_revoked, expired_before).await?;
     let codes = purge_table("oauth_auth_codes", purge_revoked, expired_before).await?;
     let device = purge_table("oauth_device_codes", purge_revoked, expired_before).await?;
 
     Ok((access, refresh, codes, device))
+}
+
+/// Hapus access token yang dicabut/kedaluwarsa — kecuali yang refresh
+/// token-nya masih hidup (tidak dicabut dan belum kedaluwarsa), seperti
+/// upstream: token itu masih bisa di-refresh, jadi tidak boleh dihapus
+/// meski access token-nya sendiri sudah kedaluwarsa/dicabut.
+async fn purge_access_tokens(
+    purge_revoked: bool,
+    expired_before: Option<Timestamp>,
+) -> laravel::Result<u64> {
+    let now = laravel::now().timestamp();
+    let live_refresh = db::table("oauth_refresh_tokens")
+        .filter(
+            col("revoked").eq(false) & (col("expires_at").is_null() | col("expires_at").gt(now)),
+        )
+        .select(["access_token_id"]);
+    let mut condition = col("id").eq("__tidak-pernah-cocok__");
+    if purge_revoked {
+        condition |= col("revoked").eq(true);
+    }
+    if let Some(cutoff) = expired_before {
+        condition |= col("expires_at").lt(cutoff);
+    }
+    condition &= col("id").is_not_in(live_refresh);
+
+    db::table("oauth_access_tokens")
+        .filter(condition)
+        .delete()
+        .await
 }
 
 async fn purge_table(

@@ -145,6 +145,11 @@ async fn client_credentials_grant(
     if !client.client.has_grant_type("client_credentials") {
         return Ok(error(StatusCode::BAD_REQUEST, "unauthorized_client"));
     }
+    // Grant client credentials hanya untuk client confidential (punya
+    // secret): client public tidak boleh memakai grant ini.
+    if client.client.secret.is_none() {
+        return Ok(invalid_client());
+    }
 
     let scopes = match validate_scopes(&client.client, &requested_scopes(form.scope.as_deref())) {
         Ok(scopes) => scopes,

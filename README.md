@@ -137,6 +137,21 @@ Scope `*` adalah superuser (semua scope). `AccessToken::can(scope)`
 memeriksa scope token; client juga bisa dibatasi scope-nya
 (kolom `scopes` di `oauth_clients`, `NULL` = semua scope diizinkan).
 
+Untuk membatasi route berdasarkan scope token (padanan middleware
+`CheckToken` / `CheckTokenForAnyScope` upstream), pakai middleware
+`check_token` / `check_token_for_any_scope` — 401 bila bearer token
+tidak ada/tidak valid/dicabut/kedaluwarsa atau tidak punya user
+(token client credentials ditolak), 403 bila scope kurang:
+
+```rust
+use laravel_passport::middleware::{check_token, check_token_for_any_scope};
+
+route.get("/data", handler)
+    .middleware(check_token(vec!["read".to_owned(), "write".to_owned()]));
+route.get("/data-atau", handler)
+    .middleware(check_token_for_any_scope(vec!["read".to_owned(), "write".to_owned()]));
+```
+
 ## Personal access token
 
 ```rust

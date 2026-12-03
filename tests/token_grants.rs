@@ -11,6 +11,7 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel::db::{self, col, values};
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use rsa::pkcs1v15::SigningKey;
@@ -20,8 +21,10 @@ use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::json;
 
-use common::{create, make_user, password_tokens, token_form};
+use common::{configure, create, make_user, password_tokens, token_form};
 use laravel_passport::clients::ClientRepository;
+use laravel_passport::scopes::Passport;
+use laravel_passport::tokens;
 
 /// Test grant `social` Apple memakai JWKS palsu di URL yang sama dengan
 /// kunci yang dibuat per test, sementara cache JWKS bersifat global
@@ -638,6 +641,320 @@ async fn token_endpoint_is_throttled(app: Application) -> laravel::Result<()> {
         ]))
         .await
         .assert_status(429);
+
+    Ok(())
+}
+
+/// --- Perdalam grant (padanan upstream PasswordGrantTest,
+/// ClientCredentialsGrantTest, RefreshTokenGrantTest,
+/// AccessTokenControllerTest, TokenGuardTest) ---
+
+#[laravel::test(app = create)]
+async fn password_grant_with_public_client_issues_tokens(app: Application) -> laravel::Result<()> {
+    // Padanan `PasswordGrantTest::testPublicClient`: client password
+    // public (tanpa secret) tidak perlu mengirim secret.
+    let user = make_user().await?;
+    let (client, secret) =
+        ClientRepository::create_password_grant_client("Public Password", None, false).await?;
+    assert!(secret.is_none());
+
+    let response = app
+        .post("/oauth/token")
+        .form([
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("client_id", client.id.as_str()),
+        ])
+        .await;
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+    assert!(
+        response.json()["refresh_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn password_grant_with_all_scopes_issues_superuser_token(
+    app: Application,
+) -> laravel::Result<()> {
+    // Padanan `PasswordGrantTest::testIssueTokenWithAllScopes`: scope
+    // `*` memberi semua scope.
+    Passport::tokens_can(&[("read", "Membaca"), ("write", "Mengubah")]);
+    let user = make_user().await?;
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("scope", "*"),
+        ]))
+        .await;
+    response.assert_status(200);
+    let token = response.json()["access_token"].as_str().unwrap().to_owned();
+
+    // Token superuser lolos middleware yang butuh `read` + `write`.
+    app.get("/api/check-token").token(&token).await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_credentials_grant_with_all_scopes(app: Application) -> laravel::Result<()> {
+    // Padanan `ClientCredentialsGrantTest::testIssueAccessTokenWithAllScopes`.
+    let (client, secret) =
+        ClientRepository::create_client_credentials_grant_client("Test CC").await?;
+    let secret = secret.expect("client credentials client punya secret");
+
+    let response = app
+        .post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", client.id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("scope", "*"),
+        ])
+        .await;
+    response.assert_status(200);
+    response.assert_json(json!({ "token_type": "Bearer" }));
+    response.assert_json_missing_path("refresh_token");
+
+    Ok(())
+}
+
+/// Aplikasi test dengan masa berlaku token client credentials 7 hari.
+fn create_dengan_ttl_cc_7_hari() -> Application {
+    configure()
+        .with_envs([("PASSPORT_CLIENT_CREDENTIALS_TOKEN_TTL", "604800")])
+        .create()
+}
+
+#[laravel::test(app = create_dengan_ttl_cc_7_hari)]
+async fn client_credentials_grant_custom_expiration(app: Application) -> laravel::Result<()> {
+    // Padanan `ClientCredentialsGrantTest::
+    // testCustomClientCredentialsTokenExpiration` (7 hari = 604800 detik).
+    let (client, secret) =
+        ClientRepository::create_client_credentials_grant_client("Test CC").await?;
+    let secret = secret.expect("client credentials client punya secret");
+
+    let response = app
+        .post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", client.id.as_str()),
+            ("client_secret", secret.as_str()),
+        ])
+        .await;
+    response.assert_status(200);
+    response.assert_json(json!({ "expires_in": 604800 }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_credentials_grant_rejects_unauthorized_client(
+    app: Application,
+) -> laravel::Result<()> {
+    // Padanan `ClientCredentialsGrantTest::testUnauthorizedClient`:
+    // client password grant tidak boleh memakai grant ini.
+    let (client, secret) =
+        ClientRepository::create_password_grant_client("Password Saja", None, true).await?;
+    let secret = secret.expect("client password punya secret");
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", client.id.as_str()),
+            ("client_secret", secret.as_str()),
+        ])
+        .await
+        .assert_json(json!({ "error": "unauthorized_client" }));
+
+    // Secret yang salah -> invalid_client.
+    let (cc, _) = ClientRepository::create_client_credentials_grant_client("Test CC").await?;
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", cc.id.as_str()),
+            ("client_secret", "secret-yang-salah"),
+        ])
+        .await
+        .assert_json(json!({ "error": "invalid_client" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn refresh_token_grant_with_narrower_scope(app: Application) -> laravel::Result<()> {
+    // Padanan `RefreshTokenGrantTest::testRefreshingToken`: refresh
+    // boleh meminta subset scope token lama.
+    Passport::tokens_can(&[
+        ("read", "Membaca"),
+        ("write", "Mengubah"),
+        ("delete", "Menghapus"),
+    ]);
+    let user = make_user().await?;
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("scope", "read write delete"),
+        ]))
+        .await;
+    response.assert_status(200);
+    let body = response.json();
+    let old_refresh = body["refresh_token"].as_str().unwrap().to_owned();
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", old_refresh.as_str()),
+            ("scope", "read delete"),
+        ]))
+        .await;
+    response.assert_status(200);
+    let new_access = response.json()["access_token"].as_str().unwrap().to_owned();
+
+    // Token baru hanya punya scope yang diminta saat refresh.
+    let list = app.get("/oauth/tokens").token(&new_access).await;
+    list.assert_json_count(1);
+    assert_eq!(list.json()[0]["scopes"], json!(["read", "delete"]));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn refresh_token_grant_rejects_additional_scopes(app: Application) -> laravel::Result<()> {
+    // Padanan `RefreshTokenGrantTest::testRefreshingTokenWithAdditionalScopes`:
+    // scope baru harus subset dari scope token lama.
+    Passport::tokens_can(&[("read", "Membaca"), ("write", "Mengubah")]);
+    let user = make_user().await?;
+
+    let response = app
+        .post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "password"),
+            ("username", user.email.as_str()),
+            ("password", "secret123"),
+            ("scope", "read"),
+        ]))
+        .await;
+    let old_refresh = response.json()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    app.post("/oauth/token")
+        .form(token_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", old_refresh.as_str()),
+            ("scope", "read write"),
+        ]))
+        .await
+        .assert_json(json!({ "error": "invalid_scope" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn token_endpoint_rejects_unsupported_grant_type(app: Application) -> laravel::Result<()> {
+    app.post("/oauth/token")
+        .form(token_form(&[("grant_type", "foo")]))
+        .await
+        .assert_json(json!({ "error": "unsupported_grant_type" }));
+
+    // Tanpa grant_type sama sekali juga ditolak dengan error yang sama.
+    app.post("/oauth/token")
+        .form(token_form(&[]))
+        .await
+        .assert_json(json!({ "error": "unsupported_grant_type" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn token_endpoint_rejects_malformed_client_id(app: Application) -> laravel::Result<()> {
+    // Padanan `AccessTokenControllerTest::
+    // testGettingAccessTokenWithMalformedUuidClientId`.
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "password"),
+            ("username", "budi@example.com"),
+            ("password", "secret123"),
+            ("client_id", "bukan-uuid"),
+            ("client_secret", "secret"),
+        ])
+        .await
+        .assert_json(json!({ "error": "invalid_client" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn guard_rejects_expired_token(app: Application) -> laravel::Result<()> {
+    // Padanan `TokenGuardTest` upstream: token kedaluwarsa tidak bisa
+    // dipakai di guard.
+    let user = make_user().await?;
+    let (access, _) = password_tokens(&app, &user.email).await;
+    db::table("oauth_access_tokens")
+        .filter(col("id").eq(tokens::hash_token(&access)))
+        .update(values! { expires_at: laravel::now().minus(2.hours()).timestamp() })
+        .await?;
+
+    app.get("/api/me").token(&access).await.assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn guard_rejects_token_for_deleted_user(app: Application) -> laravel::Result<()> {
+    // Padanan `TokenGuardTest::test_null_is_returned_if_no_user_is_found`:
+    // token milik user yang sudah tidak ada ditolak guard.
+    let issued =
+        tokens::issue_tokens(Some(9999), "test-client", &[], None, 31536000, 31536000).await?;
+
+    app.get("/api/me")
+        .token(&issued.access_token)
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_credentials_grant_rejects_public_client(app: Application) -> laravel::Result<()> {
+    // Padanan `ClientCredentialsGrantTest::testPublicClient`: client
+    // public (tanpa secret) tidak boleh memakai grant ini.
+    let (client, secret) = ClientRepository::create(
+        "CC Public",
+        &["client_credentials".to_owned()],
+        &[],
+        None,
+        false,
+        None,
+    )
+    .await?;
+    assert!(secret.is_none());
+
+    let response = app
+        .post("/oauth/token")
+        .form([
+            ("grant_type", "client_credentials"),
+            ("client_id", client.id.as_str()),
+        ])
+        .await;
+    response.assert_status(401);
+    response.assert_json(json!({ "error": "invalid_client" }));
 
     Ok(())
 }

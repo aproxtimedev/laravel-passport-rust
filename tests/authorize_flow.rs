@@ -2,12 +2,14 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use common::{create, make_user};
+use common::{TestUser, create, make_user};
 use laravel_passport::clients::ClientRepository;
+use laravel_passport::tokens;
 
 const REDIRECT_URI: &str = "https://client.example/callback";
 /// Contoh dari RFC 7636 (verifier + challenge yang sudah diketahui).
@@ -52,6 +54,26 @@ fn extract_code(location: &str) -> String {
         .expect("redirect berisi code")
         .1
         .into_owned()
+}
+
+/// Minta auth code lewat halaman authorize + consent untuk user yang
+/// sudah login, dengan URL authorize yang bisa diubah-ubah.
+async fn minta_code(app: &Application, user: &TestUser, url: &str) -> String {
+    let consent = app.get(url).acting_as(user).await;
+    consent.assert_status(200);
+    let auth_token = extract_auth_token(&consent.text());
+    let approve = app
+        .post("/oauth/authorize")
+        .acting_as(user)
+        .with_cookies_from(&consent)
+        .form([("auth_token", auth_token.as_str()), ("approved", "1")])
+        .await;
+    approve.assert_status(302);
+    extract_code(
+        approve
+            .header("location")
+            .expect("redirect berisi location"),
+    )
 }
 
 #[laravel::test(app = create)]
@@ -230,6 +252,307 @@ async fn auth_token_is_single_use(app: Application) -> laravel::Result<()> {
         .form([("auth_token", auth_token.as_str()), ("approved", "1")])
         .await
         .assert_status(403);
+
+    Ok(())
+}
+
+/// --- Perdalam authorize (padanan upstream AuthorizationCodeGrantTest,
+/// AuthorizationCodeGrantWithPkceTest, RedirectRuleTest) ---
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_invalid_code_challenge_method(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client_id, _) = make_client().await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri={REDIRECT_URI}\
+         &response_type=code&code_challenge={CODE_CHALLENGE}&code_challenge_method=sha1"
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_wrong_response_type(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client_id, _) = make_client().await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri={REDIRECT_URI}&response_type=token"
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_unknown_scope(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client_id, _) = make_client().await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri={REDIRECT_URI}\
+         &response_type=code&scope=tidak-ada"
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_uses_single_registered_redirect_when_omitted(
+    app: Application,
+) -> laravel::Result<()> {
+    // Padanan `RedirectRuleTest::test_using_registered_redirect_uris`:
+    // client dengan satu redirect URI terdaftar tidak wajib mengirim
+    // `redirect_uri`.
+    let user = make_user().await?;
+    let (client_id, _) = make_client().await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={client_id}&response_type=code"
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_missing_redirect_with_multiple_uris(
+    app: Application,
+) -> laravel::Result<()> {
+    // Dengan beberapa redirect URI terdaftar, `redirect_uri` wajib
+    // dikirim supaya tidak ambigu.
+    let user = make_user().await?;
+    let (client, _) = ClientRepository::create_authorization_code_grant_client(
+        "Multi Redirect",
+        &[
+            "https://client.example/callback".to_owned(),
+            "https://client.example/lain".to_owned(),
+        ],
+        true,
+        None,
+        false,
+    )
+    .await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={}&response_type=code",
+        client.id
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_revoked_client(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client, _) = ClientRepository::create_authorization_code_grant_client(
+        "Dicabut",
+        &[REDIRECT_URI.to_owned()],
+        true,
+        None,
+        false,
+    )
+    .await?;
+    ClientRepository::delete(&client).await?;
+
+    app.get(format!(
+        "/oauth/authorize?client_id={}&redirect_uri={REDIRECT_URI}&response_type=code",
+        client.id
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn code_exchange_rejects_wrong_redirect_uri(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client_id, client_secret) = make_client().await?;
+    let code = minta_code(&app, &user, &authorize_url(&client_id)).await;
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", "https://client.example/lain"),
+            ("code_verifier", CODE_VERIFIER),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+        ])
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn code_exchange_rejects_expired_code(app: Application) -> laravel::Result<()> {
+    let user = make_user().await?;
+    let (client_id, client_secret) = make_client().await?;
+    let code = minta_code(&app, &user, &authorize_url(&client_id)).await;
+
+    db::table("oauth_auth_codes")
+        .filter(col("id").eq(tokens::hash_token(&code)))
+        .update(values! { expires_at: laravel::now().minus(1.hours()).timestamp() })
+        .await?;
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", CODE_VERIFIER),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+        ])
+        .await
+        .assert_json(json!({ "error": "invalid_grant" }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn plain_pkce_flow_works(app: Application) -> laravel::Result<()> {
+    // Padanan `AuthorizationCodeGrantWithPkceTest::test_issue_token_with_plain`:
+    // challenge method `plain` memakai verifier apa adanya.
+    let user = make_user().await?;
+    let (client_id, client_secret) = make_client().await?;
+    let url = format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri={REDIRECT_URI}\
+         &response_type=code&state=xyz&code_challenge={CODE_VERIFIER}&code_challenge_method=plain"
+    );
+    let code = minta_code(&app, &user, &url).await;
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", CODE_VERIFIER),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+        ])
+        .await
+        .assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn code_without_challenge_exchanges_without_verifier(
+    app: Application,
+) -> laravel::Result<()> {
+    // Client confidential tanpa PKCE tetap bisa menukar code tanpa
+    // verifier (PKCE hanya wajib bila challenge dikirim).
+    let user = make_user().await?;
+    let (client_id, client_secret) = make_client().await?;
+    let url = format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri={REDIRECT_URI}\
+         &response_type=code&state=xyz"
+    );
+    let code = minta_code(&app, &user, &url).await;
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+        ])
+        .await
+        .assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn public_client_pkce_flow_exchanges_without_secret(app: Application) -> laravel::Result<()> {
+    // Padanan `AuthorizationCodeGrantWithPkceTest::testPublicClient`:
+    // client public menukar code tanpa `client_secret`.
+    let user = make_user().await?;
+    let (client, secret) = ClientRepository::create_authorization_code_grant_client(
+        "Public Client",
+        &[REDIRECT_URI.to_owned()],
+        false,
+        None,
+        false,
+    )
+    .await?;
+    assert!(secret.is_none());
+
+    let code = minta_code(&app, &user, &authorize_url(&client.id)).await;
+
+    app.post("/oauth/token")
+        .form([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", CODE_VERIFIER),
+            ("client_id", client.id.as_str()),
+        ])
+        .await
+        .assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn authorize_rejects_public_client_without_code_challenge(
+    app: Application,
+) -> laravel::Result<()> {
+    // Padanan `AuthorizationCodeGrantWithPkceTest::testRequireCodeChallenge`:
+    // client public wajib memakai PKCE.
+    let user = make_user().await?;
+    let (client, secret) = ClientRepository::create_authorization_code_grant_client(
+        "Public Client",
+        &[REDIRECT_URI.to_owned()],
+        false,
+        None,
+        false,
+    )
+    .await?;
+    assert!(secret.is_none());
+
+    // Tanpa code_challenge -> 400.
+    app.get(format!(
+        "/oauth/authorize?client_id={}&redirect_uri={REDIRECT_URI}&response_type=code&state=xyz",
+        client.id
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    // code_challenge terlalu pendek (bukan RFC-7636) -> 400.
+    app.get(format!(
+        "/oauth/authorize?client_id={}&redirect_uri={REDIRECT_URI}&response_type=code&state=xyz&code_challenge=foo",
+        client.id
+    ))
+    .acting_as(&user)
+    .await
+    .assert_status(400);
+
+    // code_challenge valid -> halaman consent (200).
+    app.get(authorize_url(&client.id))
+        .acting_as(&user)
+        .await
+        .assert_status(200);
 
     Ok(())
 }
